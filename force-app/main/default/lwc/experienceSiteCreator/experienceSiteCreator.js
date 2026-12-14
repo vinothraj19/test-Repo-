@@ -58,24 +58,17 @@ export default class ExperienceSiteCreator extends LightningElement {
     get hasError() {
         return !!this.errorMessage;
     }
-    get steps() {
-        const defs = [
-            { key: 'create', label: 'Create the site', at: CREATING },
-            { key: 'wait', label: 'Wait until Salesforce finishes building it', at: WAITING },
-            { key: 'publish', label: 'Publish the site', at: PUBLISHING }
-        ];
-        return defs.map((d) => {
-            let icon = 'utility:record';
-            let css = 'slds-text-color_weak';
-            if (this.stage > d.at || this.stage === LIVE) {
-                icon = 'utility:success';
-                css = 'slds-text-color_success';
-            } else if (this.stage === d.at) {
-                icon = this.hasError ? 'utility:error' : 'utility:clock';
-                css = this.hasError ? 'slds-text-color_error' : '';
-            }
-            return { ...d, icon, css: 'slds-item_label slds-m-left_x-small ' + css };
-        });
+    get currentStepLabel() {
+        if (this.stage === CREATING) {
+            return 'Creating the site...';
+        }
+        if (this.stage === WAITING) {
+            return 'Waiting for Salesforce to finish building the site...';
+        }
+        if (this.stage === PUBLISHING) {
+            return 'Publishing the site...';
+        }
+        return '';
     }
 
     // ---------- inputs ----------

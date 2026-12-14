@@ -1,0 +1,71 @@
+<template>
+    <lightning-card title="Create and Publish Experience Site" icon-name="standard:sites">
+        <div class="slds-p-horizontal_medium">
+            <lightning-input
+                label="Site name"
+                value={siteName}
+                onchange={handleName}
+                disabled={busy}
+                required
+            ></lightning-input>
+            <lightning-input
+                label="URL path (letters and numbers only)"
+                value={urlPath}
+                onchange={handlePath}
+                disabled={busy}
+                required
+            ></lightning-input>
+            <lightning-combobox
+                label="Template"
+                value={templateName}
+                options={templateOptions}
+                onchange={handleTemplate}
+                disabled={busy}
+            ></lightning-combobox>
+
+            <div class="slds-m-top_medium">
+                <lightning-button
+                    variant="brand"
+                    label="Create and Publish Site"
+                    icon-name="utility:add"
+                    onclick={handleCreate}
+                    disabled={busy}
+                ></lightning-button>
+            </div>
+
+            <template lwc:if={showProgress}>
+                <ul class="slds-m-top_medium">
+                    <template for:each={steps} for:item="step">
+                        <li key={step.key} class="slds-m-bottom_xx-small">
+                            <lightning-icon icon-name={step.icon} size="x-small"></lightning-icon>
+                            <span class={step.css}>{step.label}</span>
+                        </li>
+                    </template>
+                </ul>
+                <template lwc:if={busy}>
+                    <p class="slds-text-color_weak slds-m-top_small">
+                        This takes a few minutes. Please keep this page open so the site can be published automatically.
+                    </p>
+                </template>
+            </template>
+
+            <template lwc:if={infoMessage}>
+                <p class="slds-m-top_small">{infoMessage}</p>
+            </template>
+
+            <template lwc:if={isLive}>
+                <div class="slds-m-top_medium slds-text-color_success">
+                    <lightning-icon icon-name="utility:success" size="x-small"></lightning-icon>
+                    <span class="slds-m-left_x-small">The site is created and published.</span>
+                </div>
+                <template lwc:if={siteUrl}>
+                    <lightning-formatted-url value={siteUrl} label={siteUrl} target="_blank"></lightning-formatted-url>
+                </template>
+            </template>
+
+            <template lwc:if={hasError}>
+                <div class="slds-m-top_medium slds-text-color_error">{errorMessage}</div>
+            </template>
+        </div>
+    </lightning-card>
+</template>

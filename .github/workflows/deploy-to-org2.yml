@@ -1,0 +1,37 @@
+name: Deploy to Org 2
+
+# Runs every time code lands on main (for example when a pull request is merged).
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'force-app/**'
+  workflow_dispatch:   # also lets you run it by hand from the Actions tab
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli
+
+      - name: Log in to Org 2
+        env:
+          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL_ORG2 }}
+        run: |
+          echo "$SFDX_AUTH_URL" > ./org2-auth-url.txt
+          sf org login sfdx-url --sfdx-url-file ./org2-auth-url.txt --alias org2
+          rm -f ./org2-auth-url.txt
+
+      - name: Deploy Apex, LWC and Visualforce to Org 2
+        run: >
+          sf project deploy start
+          --source-dir force-app/main/default/classes
+          --source-dir force-app/main/default/lwc
+          --source-dir force-app/main/default/pages
+          --target-org org2
+          --wait 30

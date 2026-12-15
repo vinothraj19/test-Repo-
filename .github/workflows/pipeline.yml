@@ -1,0 +1,174 @@
+name: Org 1 to Org 2 Pipeline
+
+# Flow:  Org 1  ->  dev branch  ->  Pull Request  ->  main branch  ->  Org 2
+#
+#  1. SYNC     (manual)    Retrieve components from Org 1, commit them to `dev`, open a PR dev -> main.
+#  2. VALIDATE (automatic) On every PR into main, dry-run the deploy to Org 2 (nothing is changed).
+#  3. DEPLOY   (automatic) When the PR is merged (code lands on main), deploy to Org 2.
+#
+# Repository secrets needed (Settings > Secrets and variables > Actions):
+#   SFDX_AUTH_URL_ORG1   sfdx auth url of Org 1  (sf org auth show-sfdx-auth-url --target-org <org1 alias>)
+#   SFDX_AUTH_URL_ORG2   sfdx auth url of Org 2  (sf org auth show-sfdx-auth-url --target-org vinoth2ndDevOrg)
+# For the SYNC job to open the PR: Settings > Actions > General > Workflow permissions >
+#   "Read and write permissions" + "Allow GitHub Actions to create and approve pull requests".
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'force-app/**'
+  push:
+    branches: [main]
+    paths:
+      - 'force-app/**'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'What to run'
+        type: choice
+        required: true
+        default: sync-org1-to-dev
+        options:
+          - sync-org1-to-dev
+          - deploy-main-to-org2
+      metadata:
+        description: 'Components to pull from Org 1 (comma separated), used by sync-org1-to-dev'
+        type: string
+        required: false
+        default: 'ApexClass:DummyCalculator'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: org-pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DEPLOY_DIRS: >-
+    --source-dir force-app/main/default/classes
+    --source-dir force-app/main/default/lwc
+    --source-dir force-app/main/default/pages
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. SYNC: Org 1 -> dev branch -> pull request into main (manual run)
+  # ------------------------------------------------------------------
+  sync-org1-to-dev:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'sync-org1-to-dev'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli
+
+      - name: Log in to Org 1
+        env:
+          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL_ORG1 }}
+        run: |
+          echo "$SFDX_AUTH_URL" > ./org1-auth-url.txt
+          sf org login sfdx-url --sfdx-url-file ./org1-auth-url.txt --alias org1
+          rm -f ./org1-auth-url.txt
+
+      - name: Bring dev up to date with main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge origin/main --no-edit
+
+      - name: Retrieve components from Org 1
+        env:
+          METADATA: ${{ inputs.metadata }}
+        run: |
+          IFS=',' read -ra ITEMS <<< "$METADATA"
+          ARGS=()
+          for item in "${ITEMS[@]}"; do
+            item="$(echo "$item" | xargs)"
+            [ -n "$item" ] && ARGS+=(--metadata "$item")
+          done
+          sf project retrieve start "${ARGS[@]}" --target-org org1
+
+      - name: Commit and push to dev
+        id: commit
+        run: |
+          git add force-app
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Org 1 matches the repository. Nothing to commit."
+          else
+            git commit -m "Sync from Org 1: ${{ inputs.metadata }}"
+            git push origin dev
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open pull request dev -> main
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OPEN=$(gh pr list --head dev --base main --state open --json number --jq 'length')
+          if [ "$OPEN" = "0" ]; then
+            gh pr create --base main --head dev \
+              --title "Sync from Org 1: ${{ inputs.metadata }}" \
+              --body "Components retrieved from Org 1. Merge this pull request to deploy them to Org 2."
+          else
+            echo "A pull request from dev to main is already open."
+          fi
+
+  # ------------------------------------------------------------------
+  # 2. VALIDATE: dry-run deploy to Org 2 on every pull request into main
+  # ------------------------------------------------------------------
+  validate-on-org2:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli
+
+      - name: Log in to Org 2
+        env:
+          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL_ORG2 }}
+        run: |
+          echo "$SFDX_AUTH_URL" > ./org2-auth-url.txt
+          sf org login sfdx-url --sfdx-url-file ./org2-auth-url.txt --alias org2
+          rm -f ./org2-auth-url.txt
+
+      - name: Validate deploy to Org 2 (dry run, no changes)
+        run: sf project deploy start $DEPLOY_DIRS --target-org org2 --dry-run --wait 30
+
+  # ------------------------------------------------------------------
+  # 3. DEPLOY: main -> Org 2 (runs when the pull request is merged)
+  # ------------------------------------------------------------------
+  deploy-to-org2:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.action == 'deploy-main-to-org2')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli
+
+      - name: Log in to Org 2
+        env:
+          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL_ORG2 }}
+        run: |
+          echo "$SFDX_AUTH_URL" > ./org2-auth-url.txt
+          sf org login sfdx-url --sfdx-url-file ./org2-auth-url.txt --alias org2
+          rm -f ./org2-auth-url.txt
+
+      - name: Deploy Apex, LWC and Visualforce to Org 2
+        run: sf project deploy start $DEPLOY_DIRS --target-org org2 --wait 30

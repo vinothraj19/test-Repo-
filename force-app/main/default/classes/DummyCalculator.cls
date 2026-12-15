@@ -9,5 +9,6 @@ public with sharing class DummyCalculator {
 
     private static Integer nz(Integer value) {
         return value == null ? 0 : value;
+        
     }
 }

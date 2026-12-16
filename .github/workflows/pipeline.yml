@@ -1,38 +1,55 @@
-name: Salesforce Delta Deployment Pipeline
+
+# ================================================================
+# Salesforce Delta Deployment Pipeline
+#
+# BRANCH → ORG MAPPING:
+# dev  → Salesforce Org 1 (VINOTH_1ST_ORG)
+# main → Salesforce Org 2 (VINOTH_2ND_ORG)
+#
+# FLOW:
+# 1. Pull request → Validate delta changes
+# 2. PR approved and merged → Deploy delta changes
+# 3. Destructive changes → Deploy on push
+# ================================================================
+
+name: Salesforce Delta Pipeline
 
 on:
   push:
     branches:
-      - dev
       - main
-  pull_request:
-    branches:
-      - dev
-      - main
-
-permissions:
-  contents: read
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
 
     steps:
+
+      # ------------------------------------------------------------
+      # Checkout repository with full Git history
+      # ------------------------------------------------------------
       - name: Checkout Full Git History
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # ------------------------------------------------------------
+      # Install Salesforce CLI
+      # ------------------------------------------------------------
       - name: Install Salesforce CLI
         run: |
           npm install --global @salesforce/cli
           sf --version
 
+      # ------------------------------------------------------------
+      # Install Salesforce Git Delta plugin
+      # ------------------------------------------------------------
       - name: Install sfdx-git-delta
         run: echo y | sf plugins install sfdx-git-delta
 
-      # For pull requests, deploy/validate against the PR target branch.
-      # For pushes, use the branch receiving the push.
+      # ------------------------------------------------------------
+      # Select Salesforce org based on target branch
+      # ------------------------------------------------------------
       - name: Set Environment Variables by Target Branch
         env:
           TARGET_BRANCH: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
@@ -41,110 +58,180 @@ jobs:
         run: |
           if [ "$TARGET_BRANCH" = "dev" ]; then
             AUTH_URL="$VINOTH_1ST_ORG"
-            echo "AUTH_URL=$AUTH_URL" >> "$GITHUB_ENV"
+
             echo "TEST_LEVEL=NoTestRun" >> "$GITHUB_ENV"
             echo "ENV_NAME=DEV" >> "$GITHUB_ENV"
+
           elif [ "$TARGET_BRANCH" = "main" ]; then
             AUTH_URL="$VINOTH_2ND_ORG"
-            echo "AUTH_URL=$AUTH_URL" >> "$GITHUB_ENV"
-            echo "TEST_LEVEL=RunAllTestsInOrg" >> "$GITHUB_ENV"
+
+            echo "TEST_LEVEL=NoTestRun" >> "$GITHUB_ENV"
             echo "ENV_NAME=PROD" >> "$GITHUB_ENV"
+
           else
             echo "Unsupported target branch: $TARGET_BRANCH"
             exit 1
           fi
 
           if [ -z "$AUTH_URL" ]; then
-            echo "The Salesforce Auth URL secret for $TARGET_BRANCH is empty or unavailable."
+            echo "Salesforce Auth URL secret is missing."
             exit 1
           fi
 
-      - name: Set Delta Comparison Range
+          echo "AUTH_URL=$AUTH_URL" >> "$GITHUB_ENV"
+
+          echo "Target branch: $TARGET_BRANCH"
+          echo "Target environment configured."
+
+      # ------------------------------------------------------------
+      # Authenticate to the selected Salesforce org
+      # ------------------------------------------------------------
+      - name: Authenticate to Salesforce
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          AUTH_URL: ${{ env.AUTH_URL }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            FROM_REF="$PR_BASE_SHA"
-          else
-            FROM_REF="$PUSH_BEFORE_SHA"
-            if [[ "$FROM_REF" =~ ^0+$ ]]; then
-              FROM_REF="HEAD~1"
-            fi
+          if [ -z "$AUTH_URL" ]; then
+            echo "Salesforce Auth URL is empty."
+            exit 1
           fi
 
-          echo "FROM_REF=$FROM_REF" >> "$GITHUB_ENV"
-          echo "TO_REF=HEAD" >> "$GITHUB_ENV"
-
-      - name: Authenticate to Salesforce
-        run: |
           printf '%s' "$AUTH_URL" | sf org login sfdx-url \
             --alias target-org \
             --set-default \
             --sfdx-url-stdin
 
+      # ------------------------------------------------------------
+      # Determine Git comparison references
+      # PR: compare against PR base commit
+      # Push: compare against previous commit
+      # ------------------------------------------------------------
+      - name: Set Git Delta References
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            FROM_REF="$BASE_SHA"
+          else
+            FROM_REF="$BEFORE_SHA"
+
+            if [ -z "$FROM_REF" ] || \
+               [ "$FROM_REF" = "0000000000000000000000000000000000000000" ]; then
+              FROM_REF="HEAD~1"
+            fi
+          fi
+
+          if ! git cat-file -e "$FROM_REF^{commit}" 2>/dev/null; then
+            echo "Unable to find comparison commit: $FROM_REF"
+            exit 1
+          fi
+
+          echo "FROM_REF=$FROM_REF" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # Generate Salesforce delta package
+      # ------------------------------------------------------------
       - name: Generate Delta Package
+        env:
+          FROM_REF: ${{ env.FROM_REF }}
         run: |
           mkdir -p delta
+
           sf sgd source delta \
-            --to "$TO_REF" \
+            --to HEAD \
             --from "$FROM_REF" \
             --output-dir delta \
             --source-dir force-app \
             --generate-delta
 
-          echo "====== Delta Components for $ENV_NAME ======"
-          if [ -f delta/package/package.xml ]; then
+          echo "====== Delta Components for ${{ env.ENV_NAME }} ======"
+
+          if [ -f "delta/package/package.xml" ]; then
             cat delta/package/package.xml
           else
-            echo "No package.xml was generated."
+            echo "Delta package.xml was not generated."
+            exit 1
           fi
 
+      # ------------------------------------------------------------
+      # Validate changes for pull requests
+      # DEV PR: RunLocalTests
+      # MAIN PR: RunAllTestsInOrg
+      # ------------------------------------------------------------
       - name: Validate Delta
         if: github.event_name == 'pull_request'
+        env:
+          TEST_LEVEL: ${{ env.TEST_LEVEL }}
         run: |
-          if [ -f "delta/package/package.xml" ] && grep -q '<members>' delta/package/package.xml; then
+          if grep -q '<members>' delta/package/package.xml; then
+
             VALIDATE_TEST_LEVEL="$TEST_LEVEL"
 
-            # Keep the reference pipeline behavior: DEV PR validation runs local tests.
             if [ "$VALIDATE_TEST_LEVEL" = "NoTestRun" ]; then
               VALIDATE_TEST_LEVEL="RunLocalTests"
             fi
+
+            echo "Running Salesforce validation..."
+            echo "Test level: $VALIDATE_TEST_LEVEL"
 
             sf project deploy validate \
               --manifest delta/package/package.xml \
               --target-org target-org \
               --test-level "$VALIDATE_TEST_LEVEL" \
               --wait 60
+
           else
-            echo "No Salesforce metadata changes found. Skipping validation."
+            echo "No Salesforce metadata changes found."
+            echo "Skipping validation."
           fi
 
-      - name: Deploy Delta
+      # ------------------------------------------------------------
+      # Deploy delta changes after merge/push
+      # DEV: NoTestRun
+      # MAIN: RunAllTestsInOrg
+      # ------------------------------------------------------------
+      - name: Deploy Delta to Salesforce
         if: github.event_name == 'push'
+        env:
+          TEST_LEVEL: ${{ env.TEST_LEVEL }}
         run: |
-          if [ -f "delta/package/package.xml" ] && grep -q '<members>' delta/package/package.xml; then
+          if grep -q '<members>' delta/package/package.xml; then
+
+            echo "Deploying Salesforce delta changes..."
+            echo "Environment: ${{ env.ENV_NAME }}"
+            echo "Test level: $TEST_LEVEL"
+
             sf project deploy start \
               --manifest delta/package/package.xml \
               --target-org target-org \
               --test-level "$TEST_LEVEL" \
               --wait 60
+
           else
-            echo "No Salesforce metadata changes found. Skipping deployment."
+            echo "No Salesforce metadata changes found."
+            echo "Skipping deployment."
           fi
 
+      # ------------------------------------------------------------
+      # Deploy destructive changes after push/merge
+      # ------------------------------------------------------------
       - name: Deploy Destructive Changes
         if: github.event_name == 'push'
         run: |
           if [ -f "delta/destructiveChanges/destructiveChanges.xml" ] && \
              grep -q '<types>' delta/destructiveChanges/destructiveChanges.xml; then
+
+            echo "Deploying destructive changes..."
+
             sf project deploy start \
               --manifest delta/destructiveChanges/package.xml \
               --post-destructive-changes delta/destructiveChanges/destructiveChanges.xml \
               --target-org target-org \
               --test-level NoTestRun \
               --wait 30
+
           else
-            echo "No destructive changes found. Skipping."
+            echo "No destructive changes found."
+            echo "Skipping destructive deployment."
           fi

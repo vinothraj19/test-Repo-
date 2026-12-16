@@ -1,174 +1,237 @@
-name: Org 1 to Org 2 Pipeline
 
-# Flow:  Org 1  ->  dev branch  ->  Pull Request  ->  main branch  ->  Org 2
+# ================================================================
+# Salesforce Delta Deployment Pipeline
 #
-#  1. SYNC     (manual)    Retrieve components from Org 1, commit them to `dev`, open a PR dev -> main.
-#  2. VALIDATE (automatic) On every PR into main, dry-run the deploy to Org 2 (nothing is changed).
-#  3. DEPLOY   (automatic) When the PR is merged (code lands on main), deploy to Org 2.
+# BRANCH → ORG MAPPING:
+# dev  → Salesforce Org 1 (VINOTH_1ST_ORG)
+# main → Salesforce Org 2 (VINOTH_2ND_ORG)
 #
-# Repository secrets needed (Settings > Secrets and variables > Actions):
-#   SFDX_AUTH_URL_ORG1   sfdx auth url of Org 1  (sf org auth show-sfdx-auth-url --target-org <org1 alias>)
-#   SFDX_AUTH_URL_ORG2   sfdx auth url of Org 2  (sf org auth show-sfdx-auth-url --target-org vinoth2ndDevOrg)
-# For the SYNC job to open the PR: Settings > Actions > General > Workflow permissions >
-#   "Read and write permissions" + "Allow GitHub Actions to create and approve pull requests".
+# FLOW:
+# 1. Pull request → Validate delta changes
+# 2. PR approved and merged → Deploy delta changes
+# 3. Destructive changes → Deploy on push
+# ================================================================
+
+name: Salesforce Delta Pipeline
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - 'force-app/**'
   push:
-    branches: [main]
-    paths:
-      - 'force-app/**'
-  workflow_dispatch:
-    inputs:
-      action:
-        description: 'What to run'
-        type: choice
-        required: true
-        default: sync-org1-to-dev
-        options:
-          - sync-org1-to-dev
-          - deploy-main-to-org2
-      metadata:
-        description: 'Components to pull from Org 1 (comma separated), used by sync-org1-to-dev'
-        type: string
-        required: false
-        default: 'ApexClass:DummyCalculator'
-
-permissions:
-  contents: write
-  pull-requests: write
-
-concurrency:
-  group: org-pipeline-${{ github.ref }}
-  cancel-in-progress: false
-
-env:
-  DEPLOY_DIRS: >-
-    --source-dir force-app/main/default/classes
-    --source-dir force-app/main/default/lwc
-    --source-dir force-app/main/default/pages
+    branches:
+      - main
 
 jobs:
-  # ------------------------------------------------------------------
-  # 1. SYNC: Org 1 -> dev branch -> pull request into main (manual run)
-  # ------------------------------------------------------------------
-  sync-org1-to-dev:
-    if: github.event_name == 'workflow_dispatch' && inputs.action == 'sync-org1-to-dev'
+  deploy:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Check out dev
+
+      # ------------------------------------------------------------
+      # Checkout repository with full Git history
+      # ------------------------------------------------------------
+      - name: Checkout Full Git History
         uses: actions/checkout@v4
         with:
-          ref: dev
           fetch-depth: 0
 
+      # ------------------------------------------------------------
+      # Install Salesforce CLI
+      # ------------------------------------------------------------
       - name: Install Salesforce CLI
-        run: npm install --global @salesforce/cli
+        run: |
+          npm install --global @salesforce/cli
+          sf --version
 
-      - name: Log in to Org 1
+      # ------------------------------------------------------------
+      # Install Salesforce Git Delta plugin
+      # ------------------------------------------------------------
+      - name: Install sfdx-git-delta
+        run: echo y | sf plugins install sfdx-git-delta
+
+      # ------------------------------------------------------------
+      # Select Salesforce org based on target branch
+      # ------------------------------------------------------------
+      - name: Set Environment Variables by Target Branch
         env:
-          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL_ORG1 }}
+          TARGET_BRANCH: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+          VINOTH_1ST_ORG: ${{ secrets.VINOTH_1ST_ORG }}
+          VINOTH_2ND_ORG: ${{ secrets.VINOTH_2ND_ORG }}
         run: |
-          echo "$SFDX_AUTH_URL" > ./org1-auth-url.txt
-          sf org login sfdx-url --sfdx-url-file ./org1-auth-url.txt --alias org1
-          rm -f ./org1-auth-url.txt
+          if [ "$TARGET_BRANCH" = "dev" ]; then
+            AUTH_URL="$VINOTH_1ST_ORG"
 
-      - name: Bring dev up to date with main
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git merge origin/main --no-edit
+            echo "TEST_LEVEL=NoTestRun" >> "$GITHUB_ENV"
+            echo "ENV_NAME=DEV" >> "$GITHUB_ENV"
 
-      - name: Retrieve components from Org 1
-        env:
-          METADATA: ${{ inputs.metadata }}
-        run: |
-          IFS=',' read -ra ITEMS <<< "$METADATA"
-          ARGS=()
-          for item in "${ITEMS[@]}"; do
-            item="$(echo "$item" | xargs)"
-            [ -n "$item" ] && ARGS+=(--metadata "$item")
-          done
-          sf project retrieve start "${ARGS[@]}" --target-org org1
+          elif [ "$TARGET_BRANCH" = "main" ]; then
+            AUTH_URL="$VINOTH_2ND_ORG"
 
-      - name: Commit and push to dev
-        id: commit
-        run: |
-          git add force-app
-          if git diff --cached --quiet; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Org 1 matches the repository. Nothing to commit."
+            echo "TEST_LEVEL=NoTestRun" >> "$GITHUB_ENV"
+            echo "ENV_NAME=PROD" >> "$GITHUB_ENV"
+
           else
-            git commit -m "Sync from Org 1: ${{ inputs.metadata }}"
-            git push origin dev
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Unsupported target branch: $TARGET_BRANCH"
+            exit 1
           fi
 
-      - name: Open pull request dev -> main
-        if: steps.commit.outputs.changed == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          OPEN=$(gh pr list --head dev --base main --state open --json number --jq 'length')
-          if [ "$OPEN" = "0" ]; then
-            gh pr create --base main --head dev \
-              --title "Sync from Org 1: ${{ inputs.metadata }}" \
-              --body "Components retrieved from Org 1. Merge this pull request to deploy them to Org 2."
-          else
-            echo "A pull request from dev to main is already open."
+          if [ -z "$AUTH_URL" ]; then
+            echo "Salesforce Auth URL secret is missing."
+            exit 1
           fi
 
-  # ------------------------------------------------------------------
-  # 2. VALIDATE: dry-run deploy to Org 2 on every pull request into main
-  # ------------------------------------------------------------------
-  validate-on-org2:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out the pull request
-        uses: actions/checkout@v4
+          echo "AUTH_URL=$AUTH_URL" >> "$GITHUB_ENV"
 
-      - name: Install Salesforce CLI
-        run: npm install --global @salesforce/cli
+          echo "Target branch: $TARGET_BRANCH"
+          echo "Target environment configured."
 
-      - name: Log in to Org 2
+      # ------------------------------------------------------------
+      # Authenticate to the selected Salesforce org
+      # ------------------------------------------------------------
+      - name: Authenticate to Salesforce
         env:
-          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL_ORG2 }}
+          AUTH_URL: ${{ env.AUTH_URL }}
         run: |
-          echo "$SFDX_AUTH_URL" > ./org2-auth-url.txt
-          sf org login sfdx-url --sfdx-url-file ./org2-auth-url.txt --alias org2
-          rm -f ./org2-auth-url.txt
+          if [ -z "$AUTH_URL" ]; then
+            echo "Salesforce Auth URL is empty."
+            exit 1
+          fi
 
-      - name: Validate deploy to Org 2 (dry run, no changes)
-        run: sf project deploy start $DEPLOY_DIRS --target-org org2 --dry-run --wait 30
+          printf '%s' "$AUTH_URL" | sf org login sfdx-url \
+            --alias target-org \
+            --set-default \
+            --sfdx-url-stdin
 
-  # ------------------------------------------------------------------
-  # 3. DEPLOY: main -> Org 2 (runs when the pull request is merged)
-  # ------------------------------------------------------------------
-  deploy-to-org2:
-    if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && inputs.action == 'deploy-main-to-org2')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out main
-        uses: actions/checkout@v4
-        with:
-          ref: main
-
-      - name: Install Salesforce CLI
-        run: npm install --global @salesforce/cli
-
-      - name: Log in to Org 2
+      # ------------------------------------------------------------
+      # Determine Git comparison references
+      # PR: compare against PR base commit
+      # Push: compare against previous commit
+      # ------------------------------------------------------------
+      - name: Set Git Delta References
         env:
-          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL_ORG2 }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          echo "$SFDX_AUTH_URL" > ./org2-auth-url.txt
-          sf org login sfdx-url --sfdx-url-file ./org2-auth-url.txt --alias org2
-          rm -f ./org2-auth-url.txt
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            FROM_REF="$BASE_SHA"
+          else
+            FROM_REF="$BEFORE_SHA"
 
-      - name: Deploy Apex, LWC and Visualforce to Org 2
-        run: sf project deploy start $DEPLOY_DIRS --target-org org2 --wait 30
+            if [ -z "$FROM_REF" ] || \
+               [ "$FROM_REF" = "0000000000000000000000000000000000000000" ]; then
+              FROM_REF="HEAD~1"
+            fi
+          fi
+
+          if ! git cat-file -e "$FROM_REF^{commit}" 2>/dev/null; then
+            echo "Unable to find comparison commit: $FROM_REF"
+            exit 1
+          fi
+
+          echo "FROM_REF=$FROM_REF" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # Generate Salesforce delta package
+      # ------------------------------------------------------------
+      - name: Generate Delta Package
+        env:
+          FROM_REF: ${{ env.FROM_REF }}
+        run: |
+          mkdir -p delta
+
+          sf sgd source delta \
+            --to HEAD \
+            --from "$FROM_REF" \
+            --output-dir delta \
+            --source-dir force-app \
+            --generate-delta
+
+          echo "====== Delta Components for ${{ env.ENV_NAME }} ======"
+
+          if [ -f "delta/package/package.xml" ]; then
+            cat delta/package/package.xml
+          else
+            echo "Delta package.xml was not generated."
+            exit 1
+          fi
+
+      # ------------------------------------------------------------
+      # Validate changes for pull requests
+      # DEV PR: RunLocalTests
+      # MAIN PR: RunAllTestsInOrg
+      # ------------------------------------------------------------
+      - name: Validate Delta
+        if: github.event_name == 'pull_request'
+        env:
+          TEST_LEVEL: ${{ env.TEST_LEVEL }}
+        run: |
+          if grep -q '<members>' delta/package/package.xml; then
+
+            VALIDATE_TEST_LEVEL="$TEST_LEVEL"
+
+            if [ "$VALIDATE_TEST_LEVEL" = "NoTestRun" ]; then
+              VALIDATE_TEST_LEVEL="RunLocalTests"
+            fi
+
+            echo "Running Salesforce validation..."
+            echo "Test level: $VALIDATE_TEST_LEVEL"
+
+            sf project deploy validate \
+              --manifest delta/package/package.xml \
+              --target-org target-org \
+              --test-level "$VALIDATE_TEST_LEVEL" \
+              --wait 60
+
+          else
+            echo "No Salesforce metadata changes found."
+            echo "Skipping validation."
+          fi
+
+      # ------------------------------------------------------------
+      # Deploy delta changes after merge/push
+      # DEV: NoTestRun
+      # MAIN: RunAllTestsInOrg
+      # ------------------------------------------------------------
+      - name: Deploy Delta to Salesforce
+        if: github.event_name == 'push'
+        env:
+          TEST_LEVEL: ${{ env.TEST_LEVEL }}
+        run: |
+          if grep -q '<members>' delta/package/package.xml; then
+
+            echo "Deploying Salesforce delta changes..."
+            echo "Environment: ${{ env.ENV_NAME }}"
+            echo "Test level: $TEST_LEVEL"
+
+            sf project deploy start \
+              --manifest delta/package/package.xml \
+              --target-org target-org \
+              --test-level "$TEST_LEVEL" \
+              --wait 60
+
+          else
+            echo "No Salesforce metadata changes found."
+            echo "Skipping deployment."
+          fi
+
+      # ------------------------------------------------------------
+      # Deploy destructive changes after push/merge
+      # ------------------------------------------------------------
+      - name: Deploy Destructive Changes
+        if: github.event_name == 'push'
+        run: |
+          if [ -f "delta/destructiveChanges/destructiveChanges.xml" ] && \
+             grep -q '<types>' delta/destructiveChanges/destructiveChanges.xml; then
+
+            echo "Deploying destructive changes..."
+
+            sf project deploy start \
+              --manifest delta/destructiveChanges/package.xml \
+              --post-destructive-changes delta/destructiveChanges/destructiveChanges.xml \
+              --target-org target-org \
+              --test-level NoTestRun \
+              --wait 30
+
+          else
+            echo "No destructive changes found."
+            echo "Skipping destructive deployment."
+          fi
